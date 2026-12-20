@@ -82,9 +82,14 @@ def main():
     a.add_argument('--sem-janela', action='store_true')
     a.add_argument('--toque', action='append', default=[])
     a.add_argument('--h265', action='store_true', help='diz no OLA que decodifica H.265 (campo codecs = 3)')
+    a.add_argument('--pede-chave', action='store_true',
+                   help='marca o bit 8 do OLA: com --h265, o PS5 usa o modo de baixa latência, como o app. Pelo '
+                        'TCP nada se perde e o primeiro quadro é chave, então esta ferramenta nunca manda PEDIR_CHAVE')
     o = a.parse_args()
     if o.ip is not None and o.porta is None:
         a.error('--porta é obrigatório quando o IP é informado')
+    if o.pede_chave and not o.h265:
+        print('aviso: --pede-chave sem --h265 não muda nada (a baixa latência é só no H.265)', file=sys.stderr)
     toques = []
     for t in o.toque:
         xy, quando = t.split('@')
@@ -98,7 +103,8 @@ def main():
         print(f'erro ao conectar: {e}', file=sys.stderr)
         return 1
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    enviar(s, OLA, 0, struct.pack('<HHHHI32s', 1, 1920, 1080, 3 if o.h265 else 0, 0, b'Mac (teste)'))
+    enviar(s, OLA, 0, struct.pack('<HHHHI32s', 1, 1920, 1080, (3 if o.h265 else 0) | (0x100 if o.pede_chave else 0), 0,
+                                      b'Mac (teste)'))
     tipo, flags, _, n = struct.unpack('<BBHI', ler(s, 8))
     corpo = ler(s, n)
     if tipo == TCHAU:

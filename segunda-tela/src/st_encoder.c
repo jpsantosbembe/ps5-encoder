@@ -13,6 +13,8 @@
 #include "st_interno.h"
 
 #include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -71,6 +73,72 @@ static int carregar(const char *nome) {
     return r;
 }
 
+/* Depuração (só o libSceVenc do 13.60): a Venc registra cada erro com printf(formato, linha da fonte dela), o printf
+ * da libSceLibcInternal, que não chega ao klog. Com depurar_venc, a entrada do printf na tabela de importações da Venc
+ * passa a apontar para gancho_printf, que manda o texto ao nosso registro. A base vem dos segmentos do módulo
+ * (sceKernelDlsym na Venc devolve 0x80020003). No 13.60 a importação do printf fica em base+0xa4ea8, na página
+ * 0xa4000 (só leitura depois da carga). */
+typedef struct {
+    uint64_t size; /* 0x160 */
+    char nome[256];
+    struct { uint64_t endereco; uint32_t tamanho; int32_t protecao; } seg[4];
+    uint32_t nseg;
+    uint8_t digital[20];
+} st_modulo_info;
+int sceKernelGetModuleInfo(int modulo, st_modulo_info *info);
+_Static_assert(sizeof(st_modulo_info) == 0x160, "modulo info");
+int sceKernelMprotect(void *endereco, size_t tamanho, int protecao);
+static int g_mod_venc = -1, g_depurar_venc;
+void st_enc_depurar(int ligar) { g_depurar_venc = ligar; }
+static int gancho_printf(const char *fmt, ...) {
+    char b[400];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    size_t t = strlen(b);
+    while (t && (b[t - 1] == '\n' || b[t - 1] == '\r')) b[--t] = 0;
+    st_log("Venc: %s", b);
+    return n;
+}
+static void instalar_gancho_printf(void) {
+    static int feito;
+    if (feito || !g_depurar_venc || g_mod_venc < 0) return;
+    feito = 1;
+    st_modulo_info mi;
+    memset(&mi, 0, sizeof mi);
+    mi.size = sizeof mi;
+    const int r = sceKernelGetModuleInfo(g_mod_venc, &mi);
+    if (r) {
+        st_log("gancho do printf da Venc: GetModuleInfo 0x%08x", (uint32_t)r);
+        return;
+    }
+    const uintptr_t base = (uintptr_t)mi.seg[0].endereco;
+    /* só o libSceVenc do 13.60 (impressão digital do módulo e mapa de segmentos); em qualquer outro não lê nem mexe */
+    static const uint8_t digital_1360[20] = {0xb9, 0xb5, 0x38, 0x9c, 0x8a, 0x1a, 0xcc, 0x01, 0x58, 0xe5,
+                                             0xe6, 0xcc, 0xe2, 0x8b, 0x1c, 0xb0, 0x00, 0x00, 0x00, 0x00};
+    if (memcmp(mi.digital, digital_1360, sizeof digital_1360) != 0 || mi.nseg != 4 || mi.seg[0].tamanho != 0x30000u ||
+        mi.seg[1].tamanho != 0x74000u || mi.seg[2].tamanho != 0x4000u || mi.seg[3].tamanho != 0x4000u ||
+        mi.seg[2].endereco != base + 0xa4000u) {
+        char digital[41];
+        for (int i = 0; i < 20; i++) snprintf(digital + 2 * i, 3, "%02x", mi.digital[i]);
+        st_log("gancho do printf da Venc: não é o módulo do 13.60 (impressão digital %s), nada feito", digital);
+        return;
+    }
+    void **got = (void **)(base + 0xa4ea8u);
+    const int rp = sceKernelMprotect((void *)(base + 0xa4000u), 0x4000, 3);
+    if (rp) {
+        st_log("gancho do printf da Venc: mprotect 0x%08x", (uint32_t)rp);
+        return;
+    }
+    *got = (void *)gancho_printf;
+    const int rv = sceKernelMprotect((void *)(base + 0xa4000u), 0x4000, mi.seg[2].protecao);
+    if (rv)
+        st_log("gancho do printf da Venc: instalado, mas a página ficou gravável (mprotect 0x%08x)", (uint32_t)rv);
+    else
+        st_log("gancho do printf da Venc: instalado");
+}
+
 static int g_modulos; /* 1 carregados, -1 falhou (código em g_modulos_erro) */
 static uint32_t g_modulos_erro;
 
@@ -78,7 +146,7 @@ static uint32_t carregar_modulos(void) {
     if (g_modulos > 0) return 0;
     if (g_modulos < 0) return g_modulos_erro;
     int r = carregar("libSceResourceArbitrator.sprx");
-    if (r >= 0) r = carregar("libSceVenc.sprx");
+    if (r >= 0) r = g_mod_venc = carregar("libSceVenc.sprx");
     g_modulos = r >= 0 ? 1 : -1;
     g_modulos_erro = r >= 0 ? 0 : (uint32_t)r;
     return g_modulos_erro;
@@ -130,9 +198,11 @@ typedef struct {
     uint64_t pps_len;
 } venc_header_hevc;
 /* Get/SetConfig: até 11 blocos; o 3º (sub[2]) é a taxa de bits. Leitura da Venc 13.60 (SetConfig em 0x69f0: encoder,
- * parâmetros; aplica em 0xdf90). No modo 100 a Venc refaz pico = 2 x alvo e media = alvo: basta o alvo. */
+ * parâmetros; aplica em 0xdf90). */
 typedef struct { uint64_t size; void *sub[11]; } venc_params; /* 0x60 */
-typedef struct { uint64_t size; uint32_t alvo, pico, media, qp_a, qp_b, f1c; } venc_taxa; /* 0x20 */
+/* sub[2], a taxa: +0x10 = bits por quadro (pico x 1001 / (fps x 1000): 50050 = 1,5 Mbit/s a 30 fps); +0x14 e +0x18 =
+ * QPs máximos, do quadro-chave (35 no modo 300; o ProsperoSunshine mediu o efeito dele no IDR) e dos demais (51) */
+typedef struct { uint64_t size; uint32_t alvo, pico, bits_quadro, qp_max_chave, qp_max_demais, f1c; } venc_taxa; /* 0x20 */
 /* sub[1] (sceVencSetPictureConfig): o tipo do PRÓXIMO quadro. tipo 1 = intra (vira 2 em enc+0x3b4, zerado depois do
  * SetDecodedFrame: vale um quadro só), 7 = outro (vira 3, sem significado provado); modo 0 = mantém o atual. A Venc
  * mesma põe 2 ali quando descarta um quadro estourado, para recuperar as referências. Leitura da 13.60, 19/12/2026. */
@@ -270,8 +340,22 @@ void st_enc_modo(uint32_t modo) {
     __atomic_store_n(&g_modo_uso, modo ? modo : 100u, __ATOMIC_RELAXED);
 }
 
+static uint32_t g_bits_uso = 8;  /* preset+0x14 no H.265; só lido em st_enc_abrir */
+static uint32_t g_taxa_uso;      /* bit/s; 0 = o padrão: 5 Mbit/s até 720p, 4,5 Mbit/s acima */
+
+void st_enc_bits(uint32_t bits) { __atomic_store_n(&g_bits_uso, bits == 10 ? 10u : 8u, __ATOMIC_RELAXED); }
+void st_enc_taxa(uint32_t bps) { __atomic_store_n(&g_taxa_uso, bps, __ATOMIC_RELAXED); }
+static uint32_t g_qp_chave_uso, g_qp_demais_uso; /* 0 = o da Venc */
+void st_enc_qp(uint32_t qp_chave, uint32_t qp_demais) {
+    __atomic_store_n(&g_qp_chave_uso, qp_chave <= 51 ? qp_chave : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_qp_demais_uso, qp_demais <= 51 ? qp_demais : 0u, __ATOMIC_RELAXED);
+}
+
 struct st_encoder {
     void *enc;
+    int dez; /* H.265 em 10 bits: a entrada é P010 (amostras de 16 bits, os 10 de cima valem) */
+    int vui_avisado;
+    uint32_t qp_fabrica_chave, qp_fabrica_demais; /* os QPs máximos que a Venc pôs (35 e 51) */
     int largura, altura, arbitro;
     int hevc; /* 1 = H.265 */
     uint32_t passo;
@@ -344,9 +428,15 @@ static int tem_idr(const uint8_t *p, uint32_t n, int hevc) {
     return 0;
 }
 
-/* A taxa de bits. O padrão da Venc no modo 100 é um quarto do teto do nível, e no mesmo tamanho o nível do H.265 é
- * mais baixo (720p: ~2,5 a 3 Mbit/s contra 5 do H.264). Para o H.265 não sair com menos dados que o H.264, o alvo
- * dele sobe para o do H.264. Registra o que a Venc tem e o que ficou. */
+/* A taxa de bits do H.265. O padrão da Venc é baixo (720p: ~1,4 a 3 Mbit/s contra 5 do H.264, um quarto do teto do
+ * nível), e o alvo sobe para o do H.264 até 720p e para ALVO_ACIMA_DE_720P_BPS acima; se a Venc já estiver acima, fica
+ * o dela. Com taxa pedida (st_enc_taxa) o alvo é o pedido, mesmo menor. Os QPs máximos (st_enc_qp) mudam sozinhos,
+ * sem tocar na taxa. Registra o que a Venc tem e o que ficou. */
+/* Acima de 720p o alvo é menor. Na baixa latência em 1080p o primeiro SetDecodedFrame dá 0x80C78000 com pico de
+ * 10 Mbit/s (a camada de baixo, VCODECLIBENC@d033002010, recusa os bits por quadro: 333664 e também 327680), e passa
+ * com 9 Mbit/s (300297). Os bits por quadro também não podem ficar abaixo de pico / 30: com 300000 e pico de 10 Mbit/s
+ * falha até em 720p. Medido em 20/12/2026; o encoder usa ~3,5 Mbit/s em 1080p, abaixo do alvo. */
+#define ALVO_ACIMA_DE_720P_BPS 4500000u
 #define ALVO_H264_BPS 5000000u /* o padrão do H.264 em 540p e 720p (nível 3.2) */
 static void taxa_ajustar(st_encoder *e) {
     venc_taxa t = {.size = 0x20};
@@ -357,18 +447,42 @@ static void taxa_ajustar(st_encoder *e) {
         st_log("taxa de bits: GetConfig = 0x%08x", (uint32_t)r);
         return;
     }
-    st_log("taxa de bits: alvo %u, pico %u (%u, QP %u/%u)", t.alvo, t.pico, t.media, t.qp_a, t.qp_b);
+    st_log("taxa de bits: alvo %u, pico %u (%u bits por quadro, QP máximo %u/%u)", t.alvo, t.pico, t.bits_quadro,
+           t.qp_max_chave, t.qp_max_demais);
+    if (!e->qp_fabrica_chave && !e->qp_fabrica_demais) {
+        e->qp_fabrica_chave = t.qp_max_chave;
+        e->qp_fabrica_demais = t.qp_max_demais;
+    }
     if (!e->hevc) return;
-    const uint32_t alvo = t.alvo >= 100000u ? ALVO_H264_BPS : ALVO_H264_BPS / 1000u; /* bit/s ou kbit/s */
-    if (t.alvo == 0 || t.alvo >= alvo) return;
-    t.alvo = t.media = alvo;
-    t.pico = 2 * alvo;
+    const uint32_t pedida = __atomic_load_n(&g_taxa_uso, __ATOMIC_RELAXED);
+    const uint32_t bps = pedida ? pedida : e->altura > 720 ? ALVO_ACIMA_DE_720P_BPS : ALVO_H264_BPS;
+    const uint32_t alvo = t.alvo >= 100000u ? bps : bps / 1000u; /* bit/s ou kbit/s */
+    const uint32_t qc = __atomic_load_n(&g_qp_chave_uso, __ATOMIC_RELAXED);
+    const uint32_t qd = __atomic_load_n(&g_qp_demais_uso, __ATOMIC_RELAXED);
+    const uint32_t qc_quer = qc ? qc : e->qp_fabrica_chave, qd_quer = qd ? qd : e->qp_fabrica_demais;
+    const int taxa_ok = t.alvo >= alvo && !pedida; /* a taxa da Venc fica; só os QPs, se for o caso */
+    if (t.alvo == 0 || (taxa_ok && t.qp_max_chave == qc_quer && t.qp_max_demais == qd_quer)) return;
+    if (!taxa_ok) {
+        /* os bits por quadro seguem o pico na proporção que a Venc usou (o mesmo cálculo, sem supor o fps) */
+        const uint64_t por_quadro = t.pico ? (uint64_t)2u * alvo * t.bits_quadro / t.pico : 0;
+        t.alvo = alvo;
+        t.pico = 2 * alvo;
+        if (por_quadro && por_quadro <= UINT32_MAX) t.bits_quadro = (uint32_t)por_quadro;
+    }
+    t.qp_max_chave = qc_quer;
+    t.qp_max_demais = qd_quer;
     r = sceVencSetConfig(e->enc, &p);
     venc_taxa v = {.size = 0x20};
     p.sub[2] = &v;
     const int r2 = sceVencGetConfig(e->enc, &p);
-    st_log("taxa de bits do H.265 -> %u: SetConfig = 0x%08x; agora alvo %u, pico %u (GetConfig 0x%08x)", alvo,
-           (uint32_t)r, v.alvo, v.pico, (uint32_t)r2);
+    st_log("taxa de bits do H.265 -> %u: SetConfig = 0x%08x; agora alvo %u, pico %u, %u bits por quadro, QP máximo "
+           "%u/%u (GetConfig 0x%08x)", t.alvo, (uint32_t)r, v.alvo, v.pico, v.bits_quadro, v.qp_max_chave,
+           v.qp_max_demais, (uint32_t)r2);
+}
+
+void st_enc_qp_agora(st_encoder *e, uint32_t qp_chave, uint32_t qp_demais) {
+    st_enc_qp(qp_chave, qp_demais);
+    taxa_ajustar(e);
 }
 
 uint32_t st_enc_abrir(st_encoder **saida, int hevc, int baixa_latencia, int largura, int altura, int fps,
@@ -392,6 +506,7 @@ uint32_t st_enc_abrir(st_encoder **saida, int hevc, int baixa_latencia, int larg
     /* 0. os módulos do sistema (uma vez) */
     erro = carregar_modulos();
     if (erro) goto falhou;
+    instalar_gancho_printf(); /* só com depurar_venc */
 
     /* 1. o recurso, pedido ao sistema */
     g_retomado = retomado;
@@ -424,7 +539,8 @@ uint32_t st_enc_abrir(st_encoder **saida, int hevc, int baixa_latencia, int larg
     st_log("árbitro: encoder concedido em %u ms", agora_ms() - t0);
 
     /* 2. configuração a partir do preset, como a captura do sistema faz */
-    e->preset = (venc_preset){.size = 0x38, .codec = e->hevc ? 2u : 1u, .width = (uint32_t)largura, .height = (uint32_t)altura, .depth = 8,
+    e->preset = (venc_preset){.size = 0x38, .codec = e->hevc ? 2u : 1u, .width = (uint32_t)largura, .height = (uint32_t)altura,
+                              .depth = e->hevc ? __atomic_load_n(&g_bits_uso, __ATOMIC_RELAXED) : 8u,
                               .taxa = fps >= 60 ? 5994u : 2997u, .escala = baixa_latencia ? __atomic_load_n(&g_modo_uso, __ATOMIC_RELAXED) : 100u, .modo = 3,
                               .cota = RECURSO_MANUAL_ENCODE, .f28 = 1};
     e->c1.size = 0x38;
@@ -443,12 +559,16 @@ uint32_t st_enc_abrir(st_encoder **saida, int hevc, int baixa_latencia, int larg
         erro = (uint32_t)r;
         goto falhou;
     }
-    /* entrada NV12 em SDR, como a captura: passo alinhado a 256 e o par de formato 0x7a/0x6e */
-    e->passo = ((uint32_t)largura + 0xffu) & ~0xffu;
+    /* entrada NV12 em SDR, como a captura: passo alinhado a 256 e o par de formato 0x7a/0x6e. Em 10 bits o QueryPreset
+     * pede o par 0x90/0x78 (o que a captura usa em HDR), e a entrada vira P010: o passo em bytes dobra */
+    e->dez = e->hevc && e->preset.depth == 10;
+    /* o passo alinha a 256 pixels (em P010, 512 bytes): alinhado só em bytes, o 1080p de 10 bits dá 1920 pixels e o
+     * SetDecodedFrame recusa (0x80C70011) */
+    e->passo = (((uint32_t)largura + 0xffu) & ~0xffu) * (e->dez ? 2u : 1u);
     uint32_t *c3 = (uint32_t *)e->c3.b;
     c3[0] = 0x100;
-    c3[1] = 0x7a;
-    c3[2] = 0x6e;
+    c3[1] = e->dez ? 0x90u : 0x7au;
+    c3[2] = e->dez ? 0x78u : 0x6eu; /* em 10 bits a Venc só aceita o par do HDR (0x6e dá 0x80C70006 no QueryMemorySize) */
     size_t bs_tam = (c3[3] + 15u) & ~(size_t)15;
     if (bs_tam == 0 || bs_tam > (32u << 20)) bs_tam = 4u << 20;
 
@@ -459,6 +579,20 @@ uint32_t st_enc_abrir(st_encoder **saida, int hevc, int baixa_latencia, int larg
             cab_juntar(e, hdr.vps, hdr.vps_len);
             cab_juntar(e, hdr.sps, hdr.sps_len);
             cab_juntar(e, hdr.pps, hdr.pps_len);
+            /* o perfil do SPS (general_profile_idc: 1 Main, 2 Main10), depois do código de início e do cabeçalho */
+            const uint32_t ini = hdr.sps_len > 4 && hdr.sps[2] == 1 ? 3u : 4u;
+            if (hdr.sps_len > ini + 3)
+                st_log("H.265: %u bits, perfil %u no SPS", e->preset.depth, hdr.sps[ini + 3] & 0x1fu);
+            if (e->dez) { /* o SPS de 10 bits anuncia HDR (BT.2020, PQ): a imagem é SDR, BT.709 (st_vui.c) */
+                uint32_t t = e->cab_tam;
+                const int trocados = st_hevc_sps_bt709(e->cab, &t, sizeof e->cab);
+                e->cab_tam = t;
+                if (trocados > 0)
+                    st_log("H.265 em 10 bits: cor do SPS trocada para BT.709 (%d)", trocados);
+                else
+                    st_log("H.265 em 10 bits: a cor do SPS não foi trocada (%d): a imagem pode sair com cor de HDR",
+                           trocados);
+            }
         }
     } else {
         venc_header hdr = {.size = 0x118};
@@ -535,6 +669,9 @@ falhou:
 
 void st_enc_pedir_chave(st_encoder *e) { e->pedir_chave = 1; }
 
+int st_enc_dez_bits(const st_encoder *e) { return e->dez; }
+int st_enc_hevc(const st_encoder *e) { return e->hevc; }
+
 void st_enc_quadro(st_encoder *e, uint8_t **y, uint8_t **uv, uint32_t *passo) {
     *y = e->quadro.addr;
     *uv = (uint8_t *)e->quadro.addr + (size_t)e->passo * (size_t)e->altura;
@@ -542,7 +679,9 @@ void st_enc_quadro(st_encoder *e, uint8_t **y, uint8_t **uv, uint32_t *passo) {
 }
 
 uint32_t st_enc_codificar(st_encoder *e, const uint8_t **dados, uint32_t *tamanho, int *chave) {
-    venc_frame fr = {.size = 0x20, .region = &e->reg, .width = (uint32_t)e->largura, .pitch = e->passo,
+    /* o passo do quadro é em pixels (a Venc confere largura <= passo <= largura alinhada a 256); em P010 cada pixel
+     * de luma ocupa 2 bytes, então o passo em bytes da memória é o dobro */
+    venc_frame fr = {.size = 0x20, .region = &e->reg, .width = (uint32_t)e->largura, .pitch = e->dez ? e->passo / 2 : e->passo,
                      .height = (uint32_t)e->altura};
     int pedido = 0, r_pedido = 0;
     if (e->pedir_chave) { /* o aparelho perdeu a sequência: este quadro sai intra */
@@ -554,7 +693,10 @@ uint32_t st_enc_codificar(st_encoder *e, const uint8_t **dados, uint32_t *tamanh
         pedido = 1;
     }
     int r = sceVencSetDecodedFrame(e->enc, &fr);
-    if (r < 0) return (uint32_t)r;
+    if (r < 0) {
+        st_log("SetDecodedFrame = 0x%08x", (uint32_t)r);
+        return (uint32_t)r;
+    }
     /* a saída fica pronta em ~1 ms (960x540); consulta a cada 200 µs, no máximo meio segundo */
     for (int tentativas = 0; tentativas < 2500; tentativas++) {
         venc_stream bs = {.size = 0x18, .length = e->saida.len - sizeof e->cab, .address = e->saida.addr};
@@ -569,6 +711,7 @@ uint32_t st_enc_codificar(st_encoder *e, const uint8_t **dados, uint32_t *tamanh
         }
         if (r < 0 && (uint32_t)r != VENC_SAIDA_PARCIAL) {
             e->suspeito = 1;
+            st_log("GetCoded = 0x%08x", (uint32_t)r);
             return (uint32_t)r;
         }
         uint32_t n = (uint32_t)bs.length;
@@ -590,6 +733,9 @@ uint32_t st_enc_codificar(st_encoder *e, const uint8_t **dados, uint32_t *tamanh
             memmove(p + e->cab_tam, p, n);
             memcpy(p, e->cab, e->cab_tam);
             n += e->cab_tam;
+        } else if (k && e->dez && st_hevc_sps_bt709(p, &n, (uint32_t)e->saida.len) < 0 && !e->vui_avisado) {
+            e->vui_avisado = 1; /* o SPS da própria Venc no quadro: a cor dele também vira BT.709 */
+            st_log("H.265 em 10 bits: SPS do quadro não reescrito (a cor fica como a Venc mandou)");
         }
         *dados = p;
         *tamanho = n;

@@ -346,3 +346,112 @@ Captura no renderer: composição do DRC em 960x540 num buffer de leitura, entre
   ele e em H.265. App antigo ou H.264: modo 100, com quadro-chave periódico.
 - Se o `st_ligar` falhar, o DualSense segue o modo do jogo (GamePad ou Pro Controller), como no port sem a segunda tela.
 - A vibração não vai para um controle que já desligou (o app confere se o sistema ainda o tem).
+
+## 20/12/2026 — H.265 em 10 bits (Main10): testado, lançamento fica em 8 bits
+
+- Ligar: profundidade 10 no preset (+0x14). Nenhum modo de uso faz Main10 sozinho (o 600 não é 10 bits).
+- O par de formato do bloco que o QueryPreset preenche tem de ser o de 10 bits nas duas posições; com qualquer metade
+  do par de 8 bits, o QueryMemorySize recusa com 0x80C70006.
+- A entrada é P010 (amostra de 16 bits, os 10 de cima valem), e o `pitch` do quadro é **em pixels**, não em bytes:
+  com o passo em bytes, 0x80C70011 no primeiro quadro.
+- O SPS de 10 bits é um modelo fixo que anuncia HDR (BT.2020, PQ, perfil 2): o celular liga o HDR e a imagem SDR
+  estoura. `src/st_vui.c` reescreve a descrição de cor do VUI para BT.709 (1, 1, 1) no cabeçalho guardado e nos
+  quadros-chave; conferido no Mac com o SPS real (só os 24 bits da cor mudam).
+- Medido com o S25 Ultra: atraso 13,5 ms de média contra 12,8 em 8 bits; memória 31552 KiB contra 21632. Na mesma
+  cena, cor e saturação das capturas iguais às de 8 bits (0,637 contra 0,639); sem ganho visível. Decisão do João:
+  **lançamento em 8 bits**. Os ajustes de teste `WWHD_SEGUNDA_TELA_BITS`, `_TAXA` (alvo em bit/s) e `_QP` (o primeiro
+  QP do controle de taxa, 35 de fábrica) ficam na cola só para depuração.
+
+## 20/12/2026 — taxa de bits e QP: teste A/B na mesma sessão
+
+- `WWHD_SEGUNDA_TELA_TESTE_QP=s` alterna, a cada s segundos, o QP de `_QP` e o de fábrica no encoder aberto e registra
+  cada fase (kbit/s, KiB por quadro, tempo de codificar).
+- Com alvo de 10 Mbit/s, cena quase parada, 8 s por fase: tirando a primeira, as fases de QP 25 e 35 saem iguais
+  (1,4 a 1,8 Mbit/s nas duas) e as capturas não se distinguem. O `_QP` é o QP máximo do quadro-chave: só pesa no
+  primeiro quadro, que é chave.
+- A Venc no modo 300 usa ~1,5 Mbit/s de um alvo de 10: a taxa não é o limite da qualidade, e subir o alvo não muda a
+  imagem. O que decide é a escolha de QP do próprio controle de taxa; achar esse ajuste pede mais RE.
+
+## 20/12/2026 — onde está o limite da qualidade
+
+- O bloco de taxa (sub[2]), com a ajuda do mapa público do ProsperoSunshine (docs/re/encoder-options.md): +0x10 são
+  os bits por quadro (pico x 1001 / (fps x 1000)), não uma "média"; gravávamos o alvo ali. Agora segue o pico na
+  proporção da própria Venc (333666 com pico de 10 Mbit/s). +0x14/+0x18 são QPs máximos: 35 no quadro-chave (modo
+  300) e 51 nos demais.
+- A/B com troca a cada 2 s (`WWHD_SEGUNDA_TELA_QP_P` + `_TESTE_QP`): teto 30 nos demais quadros, taxa x0,93; teto 20,
+  x1,13. Quase nada: o teto não chega a apertar.
+- Por quê: lendo o QP das fatias de 25 s gravados no Mac em modo 300 (`ver-segunda-tela.py --h265 --pede-chave`,
+  leitor de slice header próprio), os quadros P saem com QP mediano 17 (p90 21); só o primeiro quadro-chave bate no
+  teto 35. O encoder já trabalha com qualidade alta e sobra taxa: a compressão não é o gargalo.
+- O que limita a imagem é antes do encoder: a resolução de 1280x720 esticada no celular e a redução do quadro do jogo
+  por vizinho mais próximo em st_cor.c (joga fora 3 de cada 4 pixels, serrilha as bordas).
+- Correção: o caminho do jogo não usa o vizinho mais próximo. A GPU já compõe o GamePad no tamanho do vídeo com filtro
+  linear (record_segunda_tela), e o conversor recebe o quadro pronto.
+
+## 20/12/2026 — vídeo em 1080p (`WWHD_SEGUNDA_TELA_VIDEO=LxA`, só depuração)
+
+- Modo 100: funciona. Atraso total de 19 a 21 ms de média no S25 (720p no modo 300: 12,8), ~6,9 Mbit/s com o som.
+- Modos 300 e 500 (baixa latência): o encoder abre, mas o primeiro quadro falha com 0x80C78000, erro que a Venc devolve
+  quando a submissão ao hardware falha, depois da validação da própria biblioteca. Plano de cor numa altura alinhada a
+  16 (1088) não muda nada; 1920x1088 nem passa da lista de tamanhos da biblioteca (360p, 540p, 720p, 1080p).
+- Os modos são usos de apps do sistema (100, 200, 300, 400, 500/700 e 800 apontam cada um para um NPXS); 300 e 800
+  ligam um ajuste de baixa latência que o 500 não liga, mas o 500 também falha em 1080p.
+- Quem faz 1080p/4K em baixa latência é o serviço de captura do sistema (libSceAvcap2, usado pelos projetos de
+  stream). Ler como ele configura a Venc é o caminho para achar a receita sem tentativa.
+- Quem configura o encoder nos serviços do sistema (módulos novos em `modulos/13.60`, só locais):
+  - RemoteplayDaemon (NPXS40102, o "dono" do modo 300) não importa a Venc: usa o libSceAvcap2, que é só cliente de IPC
+    (`SceAvcap2Ipc`). O SceShellCore importa o Avcap2 e o libSceVcodec (a camada abaixo da Venc), não a Venc.
+  - libSceAvcap2mvr (party/WebRTC, NPXS40109) importa a Venc, mas só em H.264 e VP9 (codec 1 ou 3), com presets
+    1280x720, 1920x1080 e 3840x2160 a 29,97/59,94 e o campo de modo (+0x1c) em 0.
+  - As tabelas de preset da Venc têm baixa latência em H.265 (8 e 10 bits) para 640, 960, 1280, 1920, 2560 e 3840 de
+    largura: o 1080p em baixa latência existe na biblioteca. A recusa vem depois, na submissão, e o klog não mostra
+    nada do kernel (nem a checagem de cota do VCN). O recurso 120 do árbitro tem orçamento vcn 20, igual ao da gravação
+    em 2K (110).
+
+## 20/12/2026 — 1080p em baixa latência resolvido; vira o padrão
+
+- A causa veio da própria Venc. Cada erro dela chama `printf(formato, linha)` da libSceLibcInternal, que não chega ao
+  klog (nem com `dup2(2, 1)` no jogo: o stdout dessa libc é outro). `sceKernelDlsym` na Venc e na LibcInternal devolve
+  0x80020003; `sceKernelGetModuleInfo` dá os segmentos. Com eles, `WWHD_SEGUNDA_TELA_DEPURAR_VENC` troca a entrada do
+  printf na tabela de importações da Venc (página 0xa4000, só leitura depois da carga: mprotect, troca, volta) por uma
+  função nossa que manda o texto ao registro. Só age no mapa exato de segmentos do 13.60.
+- A mensagem: `[VCODECLIBENC@d033002010:<bits por quadro>]` e `[SceVenc:A001:2145:-] error`. A camada de baixo
+  recusa os bits por quadro (sub[2] +0x10): em 1080p, com pico de 10 Mbit/s, falham 333664 e 327680; com 9 Mbit/s
+  (300297) passa. E os bits por quadro não podem ficar abaixo de pico / 30: 300000 com pico de 10 Mbit/s falha até em
+  720p. Acima de 720p o alvo passa a 4,5 Mbit/s (pico 9). O modo 300 sempre aceitou 1080p; era a nossa taxa.
+- Medido pelo Mac na tela de título, modo 300, 40 s cada:
+
+  | | 1080p | 720p |
+  |---|---|---|
+  | QP mediano dos quadros P (p10/p90) | 25 (21/29) | 22 (18/25) |
+  | taxa usada | 3,8 Mbit/s | 3,6 Mbit/s |
+  | conversão RGBA→NV12 (SSE4.1) | 1,86 ms | 0,89 ms |
+  | codificação | 2,88 ms | 1,53 ms |
+  | memória do encoder | 23552 KiB | 21632 KiB |
+
+  Ampliados para 2560x1440 (a tela do S25), os quadros de 1080p mostram letras, o selo HD e os contornos das nuvens
+  visivelmente mais nítidos. Custa ~2,4 ms a mais no PS5, com a mesma taxa.
+- Conversão: o laço escalar (4,63 ms em 1080p no PS5) ganhou um caminho SSE4.1 para o caso sem escala: 8 pixels por
+  2 linhas, `_mm_madd_epi16` + `_mm_hadd_epi32` com a mesma conta inteira. Saída idêntica bit a bit ao escalar
+  (RGBA e BGRA, larguras não múltiplas de 8); 1,86 ms no PS5.
+- H.264 em 1080p (aparelho sem HEVC) roda no modo 100, como já era por projeto (baixa latência só com H.265).
+- O Wi-Fi do Mac estava ruidoso nesse dia (ping ao PS5 de 13 ms de média e 89 ms de pico sem transmissão): os picos
+  de envio dessas rodadas são dele, não do encoder.
+- Teste final no S25 (20/12, manhã): aprovado pelo João ("tá bem bonito"). Com a imagem estável, 18,1 ms de média da
+  imagem do jogo à tela (PS5 + rede 12,6, decodificação 6,2; 720p no modo 300 dava 12,8). Os engasgos do começo do
+  teste vieram de varreduras de Wi-Fi de ~5 s no celular, pedidas pela localização do Google em nome do "Encontrar meu
+  celular" da Samsung (`com.samsung.android.fmm`; `dumpsys wifiscanner`), em rajada (uma a cada 5–10 s) até 08:51:38. Durante
+  cada varredura os quadros chegavam com 110–145 ms, e o controle atrasava junto; o PS5 não registrou nada.
+
+## 20/12/2026 — revisão independente antes do commit
+
+- A/B de QP: sem `_TAXA`, a fase de fábrica não voltava os QPs (a função saía cedo quando a taxa da Venc já bastava).
+  Os A/B das notas rodaram com `_TAXA=10000000` e o registro mostra a volta a 35/51 em todos: a conclusão vale.
+  Corrigido: os QPs mudam sozinhos, sem tocar na taxa.
+- `st_vui.c`: o RPS predito agora segue a norma (7-61 e 7-62, com os deltas guardados e sem as entradas de dPoc 0), e
+  a cor só é regravada se os três valores antigos forem da H.273. Conferido contra o CBS do ffmpeg em 520 SPS
+  sintéticos (nenhum campo fora da cor mudou; todo SPS em que o ffmpeg lê HDR foi trocado) e nos 10 streams do x265.
+- 10 bits em 1080p não funcionava: o passo do P010 era alinhado a 256 bytes (1920 pixels), e o SetDecodedFrame recusa
+  com 0x80C70011 (linha 2098 da Venc). Alinhado a 256 pixels (4096 bytes) funciona: Main 10, cor BT.709.
+- O gancho do printf só age na Venc com a impressão digital do módulo do 13.60 e restaura a proteção original da
+  página, conferindo o retorno.

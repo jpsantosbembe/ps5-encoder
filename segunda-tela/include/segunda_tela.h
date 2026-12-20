@@ -40,8 +40,15 @@ typedef struct {
     uint16_t codec;           /* o preferido: 1 = H.264 (0 também), 2 = H.265. O H.265 só vai para o aparelho que diz no
                                * OLA que o decodifica; os outros recebem H.264. Para trocar depois: st_preferir_codec */
     uint16_t modo_venc;       /* experimental: o modo de uso da Venc (preset+0x1c); 0 = 100, o padrão. 300/500/800 =
-                               * baixa latência com intra-refresh e sem quadro-chave periódico: o aparelho que perder
-                               * a sequência fica sem imagem até reconectar (ainda não há pedido de IDR) */
+                               * baixa latência com intra-refresh e sem quadro-chave periódico, só para o aparelho
+                               * que pede quadro-chave (PEDIR_CHAVE, bit 8 do OLA) e recebe H.265 */
+    uint16_t bits_venc;       /* experimental: 10 = H.265 em 10 bits (Main10, preset+0x14); 0 ou 8 = 8 bits */
+    uint32_t taxa_venc;       /* experimental: alvo da taxa de bits do H.265 em bit/s (pico 2x); 0 = o
+                               * padrão: 5 Mbit/s até 720p, 4,5 Mbit/s acima */
+    uint16_t qp_venc;         /* experimental: QP máximo do quadro-chave do H.265 (35 de fábrica no modo 300); 0 = o dela */
+    uint16_t qp_p_venc;       /* experimental: QP máximo dos demais quadros do H.265 (51 de fábrica); 0 = o dela */
+    uint16_t qp_alternar_s;   /* experimental (A/B): alterna os QPs acima e os de fábrica a cada tantos segundos */
+    uint16_t depurar_venc;    /* depuração: as mensagens de erro da Venc no registro (só o firmware 13.60) */
     /* toque do aparelho, de 0 a 1 na imagem; chamado na thread da rede */
     void (*toque)(int apertado, float x, float y, void *ctx);
     /* opcional: o controle pareado no aparelho (o GamePad): botões com os bits do VPAD do Wii U e analógicos de

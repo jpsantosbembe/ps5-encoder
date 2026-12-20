@@ -48,7 +48,8 @@ editar('vendor/wwhd/CMakeLists.txt', [(
     set(SEGUNDA_TELA_DIR $ENV{HOME}/ps5-encoder/segunda-tela)
   endif()
   list(APPEND RUNTIME_SOURCES ${PS5_PORT_DIR}/ps5/src/segunda_tela_ps5.cpp ${SEGUNDA_TELA_DIR}/src/segunda_tela.c
-       ${SEGUNDA_TELA_DIR}/src/st_encoder.c ${SEGUNDA_TELA_DIR}/src/st_cor.c)
+       ${SEGUNDA_TELA_DIR}/src/st_encoder.c ${SEGUNDA_TELA_DIR}/src/st_cor.c
+       ${SEGUNDA_TELA_DIR}/src/st_vui.c)
   include_directories(${SEGUNDA_TELA_DIR}/include)
 ''')])
 

@@ -121,7 +121,10 @@ const char* sceKernelGetFsSandboxRandomWord(void);
 
 namespace segunda_tela_ps5 {
 namespace {
-constexpr uint32_t kLargura = 1280, kAltura = 720;
+// o tamanho do vídeo: 1920x1080 (mais nítido que o 720p ampliado no aparelho, ~2,4 ms a mais no PS5 e a mesma taxa de
+// bits, medido em 20/12/2026); WWHD_SEGUNDA_TELA_VIDEO=LxA muda (depuração; lido antes do primeiro quadro, a cópia da
+// GPU cria o buffer de leitura uma vez nesse tamanho)
+uint32_t kLargura = 1920, kAltura = 1080;
 constexpr const char* kChave = "secondScreen";  // settings.ini, só sem WWHD_SEGUNDA_TELA (depuração)
 
 // O gerenciador de controle do jogo (singleton em 101F5088; motion/game_hooks.cpp): o modo em +0x1D0 é 0 com o
@@ -136,6 +139,12 @@ std::string g_jogo;
 bool g_env = false;  // WWHD_SEGUNDA_TELA decide (não grava)
 constexpr uint16_t kCodec = 2;  // H.265 preferido: a biblioteca manda H.264 ao celular que não o decodifica
 int g_modo_venc = 0;            // WWHD_SEGUNDA_TELA_VENC (o lançamento põe 300; 0 = o padrão da Venc, 100)
+int g_bits_venc = 0;            // WWHD_SEGUNDA_TELA_BITS (depuração: 10 = H.265 Main10)
+uint32_t g_taxa_venc = 0;       // WWHD_SEGUNDA_TELA_TAXA (depuração: alvo do H.265 em bit/s; 0 = o padrão)
+int g_qp_venc = 0;              // WWHD_SEGUNDA_TELA_QP (depuração: QP máximo do quadro-chave; 0 = o da Venc)
+int g_qp_p_venc = 0;            // WWHD_SEGUNDA_TELA_QP_P (depuração: QP máximo dos demais quadros; 0 = o da Venc)
+bool g_depurar_venc = false;    // WWHD_SEGUNDA_TELA_DEPURAR_VENC (depuração: as mensagens de erro da Venc no klog)
+int g_qp_alternar_s = 0;        // WWHD_SEGUNDA_TELA_TESTE_QP (depuração A/B: alterna os QPs acima e os de fábrica)
 int g_teste_chave_s = 0;        // WWHD_SEGUNDA_TELA_TESTE_CHAVE (depuração): pede um quadro-chave a cada tantos segundos
 
 // trabalhador: liga ou desliga a biblioteca até ficar como pedido
@@ -452,6 +461,12 @@ void ligar_biblioteca() {
   c.audio = 1;  // o alto-falante do GamePad (a mixagem DRC do AX, hle/ax.cpp)
   c.codec = kCodec;
   c.modo_venc = uint16_t(g_modo_venc);
+  c.bits_venc = uint16_t(g_bits_venc);
+  c.taxa_venc = g_taxa_venc;
+  c.qp_venc = uint16_t(g_qp_venc);
+  c.qp_p_venc = uint16_t(g_qp_p_venc);
+  c.qp_alternar_s = uint16_t(g_qp_alternar_s);
+  c.depurar_venc = g_depurar_venc ? 1 : 0;
   g_sem_celular_desde = agora_ns();
   const int r = st_ligar(&c);
   g_lib_ligada = r == 0;
@@ -518,6 +533,46 @@ void wwhd_segunda_tela_registrar(void) {
     const int modo = std::atoi(m);
     g_modo_venc = modo > 0 && modo <= 1000 ? modo : 0;
     if (g_modo_venc) LOG("[segunda-tela] modo da Venc: %d", g_modo_venc);
+  }
+  if (std::getenv("WWHD_SEGUNDA_TELA_DEPURAR_VENC")) {
+    g_depurar_venc = true;
+    LOG("[segunda-tela] teste: mensagens de erro da Venc no klog");
+  }
+  if (const char* v = std::getenv("WWHD_SEGUNDA_TELA_VIDEO")) {
+    unsigned l = 0, a = 0;
+    // só os tamanhos que a biblioteca aceita (st_ligar recusa os outros, e a segunda tela não ligaria)
+    if (std::sscanf(v, "%ux%u", &l, &a) == 2 && ((l == 640 && a == 360) || (l == 960 && a == 540) ||
+                                                 (l == 1280 && a == 720) || (l == 1920 && a == 1080))) {
+      kLargura = l;
+      kAltura = a;
+      LOG("[segunda-tela] teste: vídeo em %ux%u", l, a);
+    } else {
+      LOG("[segunda-tela] WWHD_SEGUNDA_TELA_VIDEO=%s ignorado (640x360, 960x540, 1280x720 ou 1920x1080)", v);
+    }
+  }
+  if (const char* b = std::getenv("WWHD_SEGUNDA_TELA_BITS")) {
+    g_bits_venc = std::atoi(b) == 10 ? 10 : 0;
+    if (g_bits_venc) LOG("[segunda-tela] teste: H.265 em %d bits", g_bits_venc);
+  }
+  if (const char* t = std::getenv("WWHD_SEGUNDA_TELA_TAXA")) {
+    const long v = std::atol(t);
+    g_taxa_venc = v >= 1000000 && v <= 50000000 ? uint32_t(v) : 0;
+    if (g_taxa_venc) LOG("[segunda-tela] teste: taxa de bits do H.265 %u", g_taxa_venc);
+  }
+  if (const char* q = std::getenv("WWHD_SEGUNDA_TELA_QP")) {
+    const int v = std::atoi(q);
+    g_qp_venc = v > 0 && v <= 51 ? v : 0;
+    if (g_qp_venc) LOG("[segunda-tela] teste: QP máximo do quadro-chave %d", g_qp_venc);
+  }
+  if (const char* q = std::getenv("WWHD_SEGUNDA_TELA_QP_P")) {
+    const int v = std::atoi(q);
+    g_qp_p_venc = v > 0 && v <= 51 ? v : 0;
+    if (g_qp_p_venc) LOG("[segunda-tela] teste: QP máximo dos demais quadros %d", g_qp_p_venc);
+  }
+  if (const char* q = std::getenv("WWHD_SEGUNDA_TELA_TESTE_QP")) {
+    const int v = std::atoi(q);
+    g_qp_alternar_s = v > 0 && v <= 600 ? v : 0;
+    if (g_qp_alternar_s) LOG("[segunda-tela] teste A/B: QP alternado a cada %d s", g_qp_alternar_s);
   }
   if (const char* t = std::getenv("WWHD_SEGUNDA_TELA_TESTE_CHAVE")) {
     g_teste_chave_s = std::atoi(t);

@@ -890,11 +890,15 @@ static void *thread_encoder(void *arg) {
     (void)arg;
     st_encoder *enc = NULL;
     uint32_t numero = 0;
+    /* teste A/B do QP (qp_alternar_s): a fase atual e o que ela mandou */
+    uint64_t ab_inicio = 0, ab_bytes = 0, ab_quadros = 0, ab_cod_us = 0;
+    int ab_fabrica = 0; /* a fase: 0 = os QPs do teste, 1 = os de fábrica */
     pthread_mutex_lock(&g_mu);
     for (;;) {
         if (g_pedida && !g_aberta && !g_resultado && !g_parar) {
             const int codec = g_codec_sessao, baixa_latencia = g_baixa_latencia_sessao;
             pthread_mutex_unlock(&g_mu);
+            st_enc_qp(g_cfg.qp_venc, g_cfg.qp_p_venc); /* o A/B pode ter deixado os de fábrica da sessão anterior */
             const uint32_t erro = st_enc_abrir(&enc, codec == CODEC_H265, baixa_latencia, g_cfg.largura, g_cfg.altura,
                                                g_cfg.fps, ao_ser_retomado, NULL);
             pthread_mutex_lock(&g_mu);
@@ -902,6 +906,8 @@ static void *thread_encoder(void *arg) {
             g_aberta = enc != NULL;
             g_resultado = enc ? 1 : -1;
             numero = 0;
+            ab_inicio = ab_bytes = ab_quadros = ab_cod_us = 0;
+            ab_fabrica = 0;
             pthread_cond_broadcast(&g_cv);
             continue;
         }
@@ -928,12 +934,35 @@ static void *thread_encoder(void *arg) {
             uint32_t passo;
             st_enc_quadro(enc, &y, &uv, &passo);
             const uint64_t t = agora_us();
-            st_rgba_para_nv12(q.px, q.w, q.h, q.passo, q.bgra, y, uv, (int)passo, g_cfg.largura, g_cfg.altura);
+            if (st_enc_dez_bits(enc))
+                st_rgba_para_p010(q.px, q.w, q.h, q.passo, q.bgra, (uint16_t *)y, (uint16_t *)uv, (int)passo,
+                                  g_cfg.largura, g_cfg.altura);
+            else
+                st_rgba_para_nv12(q.px, q.w, q.h, q.passo, q.bgra, y, uv, (int)passo, g_cfg.largura, g_cfg.altura);
             if (q.liberar) q.liberar(q.ctx); /* os pixels já foram lidos: o jogo pode reusar o buffer */
             const uint64_t t_conv = agora_us();
             const uint8_t *dados;
             uint32_t n;
             int chave;
+            if (g_cfg.qp_alternar_s && (g_cfg.qp_venc || g_cfg.qp_p_venc) && st_enc_hevc(enc)) {
+                if (!ab_inicio) ab_inicio = t;
+                if (t - ab_inicio >= (uint64_t)g_cfg.qp_alternar_s * 1000000u && ab_quadros) {
+                    const double s = (double)(t - ab_inicio) / 1e6;
+                    st_log("teste A/B: fase %s por %.1f s: %llu quadros, %.0f kbit/s, %.1f KiB por quadro, codificar "
+                           "%.2f ms; agora fase %s", ab_fabrica ? "fabrica" : "teste", s,
+                           (unsigned long long)ab_quadros, ab_bytes * 8.0 / s / 1000.0,
+                           ab_bytes / 1024.0 / (double)ab_quadros, ab_cod_us / 1000.0 / (double)ab_quadros,
+                           ab_fabrica ? "teste" : "fabrica");
+                    ab_fabrica = !ab_fabrica;
+                    if (ab_fabrica)
+                        st_enc_qp_agora(enc, 0, 0);
+                    else
+                        st_enc_qp_agora(enc, g_cfg.qp_venc, g_cfg.qp_p_venc);
+                    ab_inicio = t;
+                    ab_bytes = ab_quadros = ab_cod_us = 0;
+                }
+            }
+            const uint64_t t_cod0 = agora_us(); /* sem a troca de fase do A/B (GetConfig/SetConfig e registros) */
             if (__atomic_exchange_n(&g_pedir_chave, 0, __ATOMIC_ACQ_REL)) st_enc_pedir_chave(enc);
             const uint32_t erro = st_enc_codificar(enc, &dados, &n, &chave);
             const uint64_t t_cod = agora_us();
@@ -955,6 +984,9 @@ static void *thread_encoder(void *arg) {
                 pthread_mutex_lock(&g_mu);
                 g_quadros++;
                 g_bytes += n;
+                ab_quadros++;
+                ab_bytes += n;
+                ab_cod_us += t_cod - t_cod0;
             } else {
                 pthread_mutex_lock(&g_mu); /* enviar já marcou g_falha_envio */
             }
@@ -1098,6 +1130,10 @@ int st_ligar(const st_config_t *cfg) {
     g_cfg.codec = g_cfg.codec == CODEC_H265 ? CODEC_H265 : CODEC_H264;
     __atomic_store_n(&g_codec_pref, g_cfg.codec, __ATOMIC_RELAXED);
     st_enc_modo(g_cfg.modo_venc);
+    st_enc_bits(g_cfg.bits_venc);
+    st_enc_taxa(g_cfg.taxa_venc);
+    st_enc_qp(g_cfg.qp_venc, g_cfg.qp_p_venc);
+    st_enc_depurar(g_cfg.depurar_venc);
     int r = pthread_create(&g_t_enc, NULL, thread_encoder, NULL);
     if (!r && g_cfg.audio) {
         r = pthread_create(&g_t_audio, NULL, thread_audio, NULL);

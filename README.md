@@ -26,9 +26,9 @@ está em `segunda-tela/port-wwhd` e serve de exemplo para outros projetos.
 
 Testado num PS5 no firmware 13.60 com um Galaxy S25 Ultra:
 
-- **Vídeo:** 1280x720 a 30 quadros por segundo, em H.265. Para aparelhos que não decodificam H.265, H.264.
-- **Tempos no PS5:** cerca de 2 ms por quadro para converter e codificar.
-- **Atraso da imagem:** cerca de 15 ms de média até o celular, no modo de baixa latência da Venc.
+- **Vídeo:** 1920x1080 a 30 quadros por segundo, em H.265. Para aparelhos que não decodificam H.265, H.264.
+- **Tempos no PS5:** cerca de 5 ms por quadro para converter e codificar.
+- **Atraso da imagem:** cerca de 18 ms de média até a tela do celular, no modo de baixa latência da Venc.
 - **Som:** o alto-falante do GamePad, em PCM.
 - **Toque:** um dedo, na tela inteira do celular.
 - **Controle:** um controle Bluetooth pareado no celular vira os botões e analógicos do GamePad. Do aperto até a
