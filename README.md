@@ -3,15 +3,11 @@
 Uma API em C para usar o **encoder de vídeo de hardware do PS5** dentro de qualquer jogo, port, emulador ou
 recompilador. Com ela vêm um protocolo de rede e um app Android nativo, que levam uma **segunda tela** para o celular.
 
-O encoder é o do próprio sistema: a `libSceVenc`, a mesma da gravação de fundo do PS5. É uma API oficial da Sony, mas
-não documentada em lugar nenhum. Ela foi mapeada por engenharia reversa: structs, códigos de erro, modos de uso, o
-pedido de quadro-chave e, principalmente, como um jogo consegue usá-la. A resposta é o caminho oficial: o recurso
-`MANUAL_ENCODE` é pedido ao árbitro de recursos (`libSceResourceArbitrator`), que reserva para o jogo a cota do VCN. Tudo
-roda **dentro do processo do jogo**, sem payload externo e sem escrita no kernel. O que se aprendeu está em
-[`notas/achados.md`](notas/achados.md).
-
-Até onde sabemos, é a primeira vez que o encoder de hardware do PS5 é usado por homebrew para codificar quadros
-arbitrários.
+O encoder é o do próprio sistema: a `libSceVenc`, a mesma da gravação de fundo do PS5. O uso dela aqui veio de
+engenharia reversa: structs, códigos de erro, modos de uso, o pedido de quadro-chave e como um jogo consegue usá-la. O
+jogo segue o caminho oficial: pede o recurso `MANUAL_ENCODE` ao árbitro de recursos (`libSceResourceArbitrator`), que
+reserva para ele a cota do VCN. Tudo roda **dentro do processo do jogo**, sem payload externo e sem escrita no kernel. As
+anotações da pesquisa estão em [`notas/achados.md`](notas/achados.md).
 
 ## Para que serve
 
