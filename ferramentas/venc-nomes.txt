@@ -1,0 +1,14 @@
+aNlHqxTvPTE sceVencQueryPreset
+PXtyJsZ7578 sceVencQueryPreset2
+2cfdqkF20ZI sceVencQueryHeader
+N4NG9j8mdzo sceVencQueryMemorySize
++iw5bxfP1Hc sceVencGetHeader
+irD6EyOPBZE sceVencCreateEncoder
+4eX4H3CtEfk sceVencDeleteEncoder
+6ExR0HScaLc sceVencStartEncode
+edT5HwLDgTI sceVencStopEncode
+eh2hLMp3zDU sceVencMapMemory
+i5yjeSwjlAY sceVencUnmapMemory
+M-mpR475+UY sceVencSetDecodedFrame
+ePTrUSMxnmg sceVencGetConfig
+hLz3SP0zVF4 sceVencSetConfig

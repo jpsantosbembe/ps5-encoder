@@ -1,0 +1,31 @@
+#!/bin/bash
+# Lançador do Gradle para o macOS 27, onde o JDK dá SIGBUS (CodeHeap) com o ./gradlew normal.
+# Mesmo arranjo do nremoteplay/android: cópia do Temurin 21 em .local/jdk com assinatura local e uma
+# biblioteca (tools/jit.c) injetada só neste processo e nos filhos. Não altera o sistema nem o SDK.
+#   ./macos27 --java -version
+#   ./macos27 :protocolo:test :app:assembleDebug :app:lintDebug
+set -euo pipefail
+cd "$(dirname "$0")"
+export JAVA_HOME="$PWD/.local/jdk" GRADLE_USER_HOME="$PWD/.local/gradle"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+mkdir -p .local
+if [[ ! -f .local/preparado ]]; then
+    if [[ ! -d "$JAVA_HOME" ]]; then
+        # cp -c clona no APFS: não ocupa disco enquanto ninguém alterar os arquivos
+        cp -Rc "$(/usr/libexec/java_home -v 21)" "$JAVA_HOME"
+    fi
+    for ferramenta in java javac; do
+        codesign -f -s - "$JAVA_HOME/bin/$ferramenta"
+    done
+    touch .local/preparado
+fi
+if [[ ! -e .local/jit.dylib || tools/jit.c -nt .local/jit.dylib ]]; then
+    clang -dynamiclib -O2 -arch arm64 -arch arm64e tools/jit.c -o .local/jit.dylib
+fi
+ulimit -c 0
+export DYLD_INSERT_LIBRARIES="$PWD/.local/jit.dylib"
+if [[ ${1:-} == --java ]]; then
+    shift
+    exec "$JAVA_HOME/bin/java" "$@"
+fi
+exec "$JAVA_HOME/bin/java" -cp gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain "$@"

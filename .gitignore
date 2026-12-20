@@ -1,0 +1,30 @@
+# Nunca versionar binários da Sony nem material derivado deles (módulos decifrados, IL extraído, saída de
+# descompilação, desmontagem): ficam só em modulos/, no scratchpad e na VM.
+/modulos/
+*.sprx
+*.prx
+*.self
+*.elf
+*.bin
+*.dump
+
+# saídas de teste e de execução (klogs, capturas, vídeos)
+saida/
+*.h264
+*.h265
+*.hevc
+*.ivf
+
+# código de terceiros (GPL-3.0, John Törnblom / OnionHEN, ps5-payload-dev/elfldr): fica só local
+/injetor/elfldr.c
+/injetor/pt.c
+/injetor/onion/
+
+# gerados
+__pycache__/
+*.o
+*.a
+.DS_Store
+
+# endereços e tamanhos tirados da tabela de exports do módulo decifrado: ficam só locais
+/ferramentas/venc-exports.txt
