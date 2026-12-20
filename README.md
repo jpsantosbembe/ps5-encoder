@@ -1,26 +1,36 @@
-# Segunda tela do PS5 — feita 100% com IA
+# ps5-encoder — feito 100% com IA
 
-A tela do GamePad do Wii U no celular, com um jogo rodando no PS5.
+Uma API em C para usar o **encoder de vídeo de hardware do PS5** dentro de qualquer jogo, port, emulador ou
+recompilador. Com ela vêm um protocolo de rede e um app Android nativo, que levam uma **segunda tela** para o celular.
 
-O jogo entrega a imagem da segunda tela. O **encoder de vídeo de hardware do PS5** (`libSceVenc`) a codifica em H.265
-ou H.264, e ela vai pela rede local para um **app Android nativo**. O app mostra a imagem e toca o som. Na volta ele
-manda ao PS5 o toque, os botões e analógicos do controle pareado no celular e o giroscópio; e recebe a vibração.
-Celular e controle juntos fazem o papel do GamePad, e o DualSense fica como Pro Controller.
+O encoder é o do próprio sistema: a `libSceVenc`, a mesma da gravação de fundo do PS5. É uma API oficial da Sony, mas
+não documentada em lugar nenhum. Ela foi mapeada por engenharia reversa: structs, códigos de erro, modos de uso, o
+pedido de quadro-chave e, principalmente, como um jogo consegue usá-la. A resposta é o caminho oficial: o recurso
+`MANUAL_ENCODE` é pedido ao árbitro de recursos (`libSceResourceArbitrator`), que reserva para o jogo a cota do VCN. Tudo
+roda **dentro do processo do jogo**, sem payload externo e sem escrita no kernel. O que se aprendeu está em
+[`notas/achados.md`](notas/achados.md).
 
-Tudo roda **dentro do processo do jogo** e **pelo caminho oficial do sistema**: o recurso `MANUAL_ENCODE` é pedido ao
-árbitro de recursos (`libSceResourceArbitrator`), que reserva a cota do VCN para o jogo, a mesma usada pela gravação de
-fundo. Não há payload externo nem escrita no kernel. Até onde sabemos, é a primeira vez que o encoder de hardware do
-PS5 é usado por homebrew para codificar quadros arbitrários.
+Até onde sabemos, é a primeira vez que o encoder de hardware do PS5 é usado por homebrew para codificar quadros
+arbitrários.
 
-O primeiro alvo é o port de *The Legend of Zelda: The Wind Waker HD* para PS5
-([griches/PS5_WindWakerHD](https://github.com/griches/PS5_WindWakerHD)). A biblioteca é genérica e serve para qualquer
-port ou emulador que tenha uma segunda tela, como o GamePad do Wii U ou a tela de baixo do 3DS.
+## Para que serve
 
-## O que funciona
+- **Segunda tela de qualquer plataforma que tinha uma:** o GamePad do Wii U, a tela de baixo do DS e do 3DS, ou
+  qualquer outra, num port, emulador ou recompilador para PS5. O programa entrega a imagem, e a API codifica e manda ao
+  celular. O celular devolve toque, controle, giroscópio e vibração, e toca o som.
+- **Base para qualquer coisa que precise codificar vídeo no PS5:** o código do encoder (`segunda-tela/src/st_encoder.c`)
+  e as notas servem para gravar ou transmitir de dentro de um programa.
 
-Testado num PS5 no firmware 13.60 com um Galaxy S25 Ultra.
+## O primeiro uso: Wind Waker HD
 
-- **Vídeo:** 1280x720 a 30 quadros por segundo, em H.265. O app oferece H.264 a quem não decodifica H.265.
+O port de *The Legend of Zelda: The Wind Waker HD* para PS5
+([griches/PS5_WindWakerHD](https://github.com/griches/PS5_WindWakerHD)) é o primeiro a usar a API. Nele, o celular com
+um controle Bluetooth acoplado faz o papel do GamePad, e o DualSense fica como Pro Controller. A integração inteira
+está em `segunda-tela/port-wwhd` e serve de exemplo para outros projetos.
+
+Testado num PS5 no firmware 13.60 com um Galaxy S25 Ultra:
+
+- **Vídeo:** 1280x720 a 30 quadros por segundo, em H.265. Para aparelhos que não decodificam H.265, H.264.
 - **Tempos no PS5:** cerca de 2 ms por quadro para converter e codificar.
 - **Atraso da imagem:** cerca de 15 ms de média até o celular, no modo de baixa latência da Venc.
 - **Som:** o alto-falante do GamePad, em PCM.
@@ -37,7 +47,7 @@ Testado num PS5 no firmware 13.60 com um Galaxy S25 Ultra.
 
 | pasta | o que tem |
 |---|---|
-| `segunda-tela/include`, `segunda-tela/src` | a biblioteca em C para o PS5: rede, encoder, áudio e entrada |
+| `segunda-tela/include`, `segunda-tela/src` | a API em C para o PS5: encoder, rede, áudio e entrada |
 | `segunda-tela/stubs` | stubs de link das bibliotecas do sistema (só as assinaturas) |
 | `segunda-tela/android` | o app Android (Kotlin, Jetpack Compose, MediaCodec) e o módulo `protocolo`, com testes |
 | `segunda-tela/port-wwhd` | a integração com o port do Wind Waker HD: a cola (`segunda_tela_ps5.cpp`) e o script que aplica os trechos na árvore do port (`aplicar.py`) |
@@ -47,9 +57,10 @@ Testado num PS5 no firmware 13.60 com um Galaxy S25 Ultra.
 | `ferramentas` | scripts de engenharia reversa: nomes por NID, imports, desmontagem |
 | `notas` | as anotações da pesquisa: structs, erros, a cota do VCN, o caminho oficial, medições |
 
-## A biblioteca
+## A API
 
-A API está em [`segunda-tela/include/segunda_tela.h`](segunda-tela/include/segunda_tela.h):
+Está em [`segunda-tela/include/segunda_tela.h`](segunda-tela/include/segunda_tela.h). Nada nela é do Wii U: a
+resolução, o fps e o que fazer com toque, controle e movimento são do programa que a usa.
 
 1. O jogo chama `st_ligar` com a resolução e os callbacks: toque, controle, movimento e mudança de estado.
 2. A cada quadro, pergunta `st_quer_quadro()`. Se a resposta for sim, entrega os pixels BGRA com `st_enviar_quadro`.
@@ -58,8 +69,8 @@ A API está em [`segunda-tela/include/segunda_tela.h`](segunda-tela/include/segu
 Quando não há aparelho conectado, o custo é uma thread dormindo. O encoder só é pedido ao sistema enquanto há um
 aparelho conectado e é devolvido quando ele sai; aí a gravação de fundo do sistema volta sozinha.
 
-Para compilar, use o [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk). No caso do Wind Waker HD, a biblioteca
-entra no eboot do port:
+Para compilar, use o [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk): os arquivos de `segunda-tela/src` entram no eboot
+do programa, e os de `segunda-tela/stubs` servem para o link com as bibliotecas do sistema. No caso do Wind Waker HD:
 
 ```sh
 python3 segunda-tela/port-wwhd/aplicar.py <árvore do PS5_WindWakerHD> segunda-tela
