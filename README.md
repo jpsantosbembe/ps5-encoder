@@ -105,6 +105,17 @@ o `./gradlew`.
 - Um celular Android 12 ou mais novo na mesma rede. Um controle Bluetooth acoplado é opcional (como o GameSir G8+, que
   deixa o conjunto com cara de GamePad).
 
+## Trabalhos relacionados
+
+Conferido em dezembro de 2026:
+
+- [heydemoura/ps5-web-stream](https://github.com/heydemoura/ps5-web-stream) e
+  [seregonwar/PBS-Payload](https://github.com/seregonwar/PBS-Payload): payloads que transmitem a saída do HDMI do
+  PS5, codificada em H.264 no encoder de hardware pela captura do sistema (`libSceAvcap2`). Aqui, o que vai para o
+  encoder é uma imagem que o próprio jogo entrega, e não a da TV.
+- [premohq/PlayTendoh](https://github.com/premohq/PlayTendoh): emulador para PS5 com a segunda tela do Wii U e do 3DS
+  no navegador do celular, em JPEG por software (`port/stream/jpeg.cpp`) por WebSocket.
+
 ## Licença
 
 Domínio público ([Unlicense](LICENSE)): copie, mude, use e distribua como quiser, sem pedir e sem citar. Só não vale
